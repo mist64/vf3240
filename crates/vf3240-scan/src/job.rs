@@ -293,6 +293,17 @@ fn run(
     } else {
         None
     };
+    if !use_stairs {
+        if let Some(chips) = &chip_offsets {
+            let worst = chips.iter().map(|c| c.2.abs()).fold(0.0, f64::max);
+            if worst >= 0.25 {
+                eprintln!(
+                    "vf3240: warning: the chip stagger (up to {worst:.2} rows at {} dpi) is only corrected at 1200 and 2400 dpi; seams may show a vertical step at this resolution",
+                    mode.dpi
+                );
+            }
+        }
+    }
     let writer = std::thread::spawn(move || -> io::Result<String> {
         let mut busy = std::time::Duration::ZERO;
         let mut n = 0u32;
@@ -341,6 +352,9 @@ fn run(
         let phase = match st.as_mut() {
             Some(st) => {
                 st.finish(&mut emit)?;
+                if let Some(p) = st.problems() {
+                    eprintln!("vf3240: warning: staircase stage: {p}; this is a driver bug, please report it");
+                }
                 st.summary()
             }
             None => {

@@ -219,7 +219,10 @@ pub fn tables(stats: &[BlockStats], period: usize) -> Option<[Positions; 3]> {
 /// rows (absolute indices, clamped by the caller) using `pos`; writes
 /// channel `c` of `out`. `chip` is `(columns, vertical stagger in rows)`:
 /// those columns' chip shows the paper that many rows later, so the output
-/// row is taken from that much earlier in the stream.
+/// row is taken from that much earlier in the stream. Returns the source row
+/// `i` and the fraction `t` used: the output is a Hermite step between rows
+/// `i` and `i + 1` with `t` in `0..1`, reading rows `i - 1 ..= i + 2`; `t`
+/// outside that range means the window did not bracket the target.
 pub fn resample_row<'a>(
     pos: &Positions,
     c: usize,
@@ -228,7 +231,7 @@ pub fn resample_row<'a>(
     fetch: &dyn Fn(isize) -> &'a [u16],
     out: &mut [u16],
     max_value: f64,
-) {
+) -> (isize, f64) {
     let (cols, chip_offset) = chip;
     let target = y as f64 - chip_offset;
     // The search starts LOOKBACK rows below the target, not below `y`: a
@@ -276,6 +279,7 @@ pub fn resample_row<'a>(
         let v = b00 * v1 + b10 * h1 * m1 + b01 * v2 + b11 * h1 * m2;
         out[x] = v.round().clamp(0.0, max_value) as u16;
     }
+    (i, tt)
 }
 
 /// Streaming stage. Rows go in; output rows come out `WINDOW / 2 + BLOCK`
@@ -296,6 +300,13 @@ pub struct Destair {
     chips: Vec<(usize, usize, f64)>,
     /// Rows the largest positive stagger reaches back beyond LOOKBACK.
     stagger_back: usize,
+    /// Resampling steps whose window did not bracket the target (`t` outside
+    /// `0..1`): the output there is an extrapolation. Must stay 0.
+    pub extrapolated: u64,
+    /// Steps that needed a row already dropped from the buffer or not yet
+    /// received (outside the image's ends). Must stay 0.
+    pub unavailable: u64,
+    finishing: bool,
     pub good_blocks: usize,
     pub total_blocks: usize,
     out: Vec<u16>,
@@ -317,6 +328,9 @@ impl Destair {
             max_value: f64::from(max_value),
             chips: vec![(0, width, 0.0)],
             stagger_back: 0,
+            extrapolated: 0,
+            unavailable: 0,
+            finishing: false,
             received: 0,
             emitted: 0,
             rows: std::collections::VecDeque::new(),
@@ -449,9 +463,10 @@ impl Destair {
             rows[i - first].as_slice()
         };
         let mut out = std::mem::take(&mut self.out);
+        let (mut extrapolated, mut unavailable) = (0u64, 0u64);
         for (c, pc) in pos.iter().enumerate() {
             for &(start, end, off) in &self.chips {
-                resample_row(
+                let (i, t) = resample_row(
                     pc,
                     c,
                     y,
@@ -460,8 +475,26 @@ impl Destair {
                     &mut out,
                     self.max_value,
                 );
+                if !(-1e-9..=1.0 + 1e-9).contains(&t) {
+                    extrapolated += 1;
+                }
+                // Rows before the image start or, while finishing, after its
+                // end are legitimately clamped; anything else was dropped too
+                // early or not waited for.
+                let dropped = first > 0 && i - 1 < first as isize;
+                let not_yet = !self.finishing && i + 2 > last as isize;
+                if dropped || not_yet {
+                    unavailable += 1;
+                }
             }
         }
+        debug_assert_eq!(
+            extrapolated, 0,
+            "row {y}: resampling window missed the target"
+        );
+        debug_assert_eq!(unavailable, 0, "row {y}: source rows not in the buffer");
+        self.extrapolated += extrapolated;
+        self.unavailable += unavailable;
         self.out = out;
     }
 
@@ -470,6 +503,7 @@ impl Destair {
         emit: &mut dyn FnMut(&[u16]) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         // Measure the partial last block, then emit everything left.
+        self.finishing = true;
         let done_blocks = self.stats.back().map_or(0, |(b, _)| b + 1);
         let last_block = self.received.saturating_sub(1) / BLOCK;
         for b in done_blocks..=last_block {
@@ -481,6 +515,26 @@ impl Destair {
             ob += 1;
         }
         Ok(())
+    }
+
+    /// Internal assumptions that did not hold during this scan, or `None`.
+    /// Each case means some rows were resampled from the wrong data and the
+    /// code needs a fix, not the scan.
+    pub fn problems(&self) -> Option<String> {
+        let mut p = Vec::new();
+        if self.extrapolated > 0 {
+            p.push(format!(
+                "{} chip-row steps were extrapolated (window missed the target)",
+                self.extrapolated
+            ));
+        }
+        if self.unavailable > 0 {
+            p.push(format!(
+                "{} chip-row steps needed rows outside the buffer",
+                self.unavailable
+            ));
+        }
+        (!p.is_empty()).then(|| p.join("; "))
     }
 
     pub fn summary(&self) -> String {
