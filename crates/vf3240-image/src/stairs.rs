@@ -231,11 +231,16 @@ pub fn resample_row<'a>(
 ) {
     let (cols, chip_offset) = chip;
     let target = y as f64 - chip_offset;
-    let mut i = y as isize - LOOKBACK as isize;
+    // The search starts LOOKBACK rows below the target, not below `y`: a
+    // chip stagger larger than LOOKBACK would otherwise pin `i` at the
+    // bottom of the window and turn the Hermite step into an extrapolation,
+    // which overshoots wildly where the staircase spacing is small.
+    let lo = target.floor() as isize - LOOKBACK as isize;
+    let mut i = lo;
     while pos.pos((i + 1) as f64) <= target {
         i += 1;
     }
-    while i > y as isize - LOOKBACK as isize && pos.pos(i as f64) > target {
+    while i > lo && pos.pos(i as f64) > target {
         i -= 1;
     }
     let p = |k: isize| pos.pos(k as f64);
@@ -289,6 +294,8 @@ pub struct Destair {
     current: [Positions; 3],
     /// Column ranges of the chips with their vertical stagger in rows.
     chips: Vec<(usize, usize, f64)>,
+    /// Rows the largest positive stagger reaches back beyond LOOKBACK.
+    stagger_back: usize,
     pub good_blocks: usize,
     pub total_blocks: usize,
     out: Vec<u16>,
@@ -309,6 +316,7 @@ impl Destair {
             period,
             max_value: f64::from(max_value),
             chips: vec![(0, width, 0.0)],
+            stagger_back: 0,
             received: 0,
             emitted: 0,
             rows: std::collections::VecDeque::new(),
@@ -374,6 +382,11 @@ impl Destair {
     /// Per-chip column ranges and vertical stagger (`seams::chip_offsets`).
     pub fn with_chip_offsets(mut self, chips: Vec<(usize, usize, f64)>) -> Self {
         if !chips.is_empty() {
+            self.stagger_back = chips
+                .iter()
+                .map(|c| c.2.max(0.0).ceil() as usize)
+                .max()
+                .unwrap_or(0);
             self.chips = chips;
         }
         self
@@ -412,11 +425,12 @@ impl Destair {
             emit(&self.out)?;
             self.emitted = y + 1;
         }
-        // Drop rows no longer needed: keep LOOKBACK + 4 before the next output row,
-        // and everything the pending blocks' statistics still need (2 blocks + margins).
+        // Drop rows no longer needed: keep LOOKBACK + 4 before the next output row
+        // (plus the stagger reach), and everything the pending blocks' statistics
+        // still need (2 blocks + margins).
         let keep_from = self
             .emitted
-            .saturating_sub(LOOKBACK + 4)
+            .saturating_sub(LOOKBACK + 4 + self.stagger_back)
             .min((ob + 1) * BLOCK);
         let stats_need = self.received.saturating_sub(BLOCK + 2 * WIDE);
         let keep_from = keep_from.min(stats_need);
@@ -677,5 +691,75 @@ mod tests {
         let (out, summary) = run(&rows, 10);
         assert_eq!(out.len(), rows.len());
         assert!(summary.contains(": 0 of"), "{summary}");
+    }
+
+    #[test]
+    fn chip_offset_beyond_the_lookback_stays_within_the_input_range() {
+        // A real 2400 dpi table (spacings 0.5 / 1.1 / 2.0 / 0.4) and the last
+        // chip's stagger of +6.6 rows, more than LOOKBACK. The output must be an
+        // interpolation of the input rows, never an extrapolation that overshoots.
+        let pos = Positions::from_counts(4, &[50, 110, 200, 40]);
+        let width = 8;
+        let rows: Vec<Vec<u16>> = (0..40)
+            .map(|y| vec![if (y / 3) % 2 == 0 { 30 } else { 220 }; width * 3])
+            .collect();
+        let fetch = |i: isize| -> &[u16] { rows[i.clamp(0, 39) as usize].as_slice() };
+        let mut out = vec![0u16; width * 3];
+        for y in 20..32 {
+            for c in 0..3 {
+                resample_row(&pos, c, y, (0..width, 6.6), &fetch, &mut out, 255.0);
+            }
+            for &v in &out {
+                assert!(
+                    (30..=220).contains(&v),
+                    "row {y}: {v} outside the input range"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn large_staggers_move_the_edge_through_the_whole_stage() {
+        // One edge at row 400 everywhere; the left chip is 6.6 rows ahead of
+        // the paper, the right chip 6.6 rows behind. Both exceed LOOKBACK, so
+        // this also checks that enough rows are kept behind the output.
+        let width = 240;
+        let n = 1500;
+        let rows: Vec<Vec<u16>> = (0..n)
+            .map(|y| vec![if y < 400 { 220 } else { 30 }; width * 3])
+            .collect();
+        let mut st = Destair::new(width, 4, (0.0, 0.0), 255)
+            .with_chip_offsets(vec![(0, width / 2, -6.6), (width / 2, width, 6.6)]);
+        let mut out = Vec::new();
+        for r in &rows {
+            st.push(r.clone(), &mut |o| {
+                out.push(o.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        }
+        st.finish(&mut |o| {
+            out.push(o.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out.len(), n);
+        let pos = |x: usize| -> f64 {
+            let (mut num, mut den) = (0.0, 0.0);
+            for y in 380..420 {
+                let g = f64::from(out[y][3 * x + 1]) - f64::from(out[y + 1][3 * x + 1]);
+                num += g * (y as f64 + 0.5);
+                den += g;
+            }
+            num / den
+        };
+        let (l, r) = (pos(10), pos(width - 10));
+        assert!((l - 392.9).abs() < 0.3, "left {l:.2}");
+        assert!((r - 406.1).abs() < 0.3, "right {r:.2}");
+        for row in &out {
+            for &v in row {
+                assert!((30..=220).contains(&v), "{v} outside the input range");
+            }
+        }
     }
 }
