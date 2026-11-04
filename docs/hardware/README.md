@@ -137,6 +137,7 @@ Scans and still frames are not kept in the repository.
 ## Buttons
 
 - Pressing the four front buttons gives key-status (`0x8E`/`wIndex 0x21`) events `0x04`, `0x08`, `0x20`, `0x40`, each reported once and cleared by the read (a 3 s hold still reports once). Register `0x31` shows the live state, active low (`0xff` → `0xfb`/`0xf7`/`0xdf`/`0xbf` while held). The interrupt endpoint `0x83` produces nothing.
+- From the bottom of the panel up, the buttons report `0x04`, `0x08`, `0x20`, `0x40`.
 - The power button's short presses drop register `0x33` bit 1 for ~0.35 s with no key-status event and do not power the unit off: a live-only input.
 - `vf3240 --multiple` scans on each press; calibration repeats to identical values between presses.
 

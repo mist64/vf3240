@@ -97,13 +97,17 @@ staircase, are measured from the scan itself and need nothing.
 cargo build --release                      # the binary is target/release/vf3240
 vf3240 page.tif --dpi 2400                 # one scan of the whole bed
 vf3240 photo.png --dpi 600 --area 1,2,6,4  # part of the bed: x, y, width, height in inches from the top-left corner
-vf3240 --multiple ~/scans --dpi 600        # scan on every button press
+vf3240 --multiple ~/scans --dpi 2400       # buttons, bottom to top: 2400, 1200, 600, 300 dpi
 ```
+
+In `--multiple`, the bottom button scans at `--dpi` and each button above it
+one step lower in 2400, 1200, 600, 300, 200. A button with no step left does
+nothing.
 
 Add the `--seams …` line from your calibration to every one of these, or
 export it once as `VF3240_SEAMS`.
 
-Run `vf3240` without arguments for the full option list. Needs libusb and
+`vf3240 --help` lists all options. Needs libusb and
 a scanner that no other driver has claimed.
 
 ## Platforms

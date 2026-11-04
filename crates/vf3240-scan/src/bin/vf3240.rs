@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! vf3240 <out.ppm|out.png|out.tif> [lines] [options]   one scan, then exit
-//! vf3240 --multiple <dir> [--prefix scan] [options]    scan on every button press
+//! vf3240 --multiple <dir> [--prefix scan] [options]    scan on every button press,
+//!                                                      resolution chosen by the button
 //! vf3240 --seam-target <target.pdf>                    print this, lay it on the bed
 //! vf3240 --calibrate-seams [--passes N] [--seams …]    scan the printed target N times (sheet
 //!                                                      moved between passes), measure the seams
@@ -24,15 +25,19 @@
 //!
 //! `--multiple` waits for a scanner button, scans into `<dir>/<prefix>-NNNN.tif`
 //! and loops. Numbers continue from the highest existing file of that prefix,
-//! so the tool can be restarted without overwriting anything.
+//! so the tool can be restarted without overwriting anything. The bottom button
+//! scans at `--dpi`, and each button above it one step lower in 2400, 1200, 600,
+//! 300, 200; a button with no step left is ignored. All other options apply to
+//! every button, and `--area` covers the same part of the bed at each resolution.
 //!
 //! Button detection: the key status byte (control request `0x8E`,
 //! `wIndex = 0x21`, `MyScanner_GetKeyStatus`) is polled every 50 ms. It is
 //! `0x00` until a button is pressed, then holds one bit per button (`0x04`,
 //! `0x08`, `0x20`, `0x40`) until a read clears it (`02-opcode-map.md`,
-//! verified on hardware). Any non-zero event starts a scan and is logged;
-//! presses made during a scan are discarded.
+//! verified on hardware). Any other value, such as two buttons between polls,
+//! is logged and ignored; presses made during a scan are discarded.
 
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -44,19 +49,27 @@ use vf3240_scan::job;
 const OP_READ: u16 = 0x008e;
 const IDX_KEY: u16 = 0x0021;
 const POLL: Duration = Duration::from_millis(50);
+const LOG_PROGRESS_EVERY: Duration = Duration::from_secs(10);
+/// Resolutions from the top down; the front-panel buttons step through these.
+const DPI_STEPS: [u32; 5] = [2400, 1200, 600, 300, 200];
 
-fn usage() -> ExitCode {
-    eprintln!(
-        "usage: vf3240 <out.ppm|out.png|out.tif> [lines] [options]\n       \
-         vf3240 --multiple <dir> [--prefix scan] [options]\n       \
+const USAGE: &str = "usage: vf3240 <out.ppm|out.png|out.tif> [lines] [options]\n       \
+         vf3240 --multiple <dir> [--prefix scan] [options]   (bottom button --dpi, each button above one step lower)\n       \
          vf3240 --seam-target <target.pdf>\n       \
          vf3240 --calibrate-seams [--passes N] [--seams ...] [--verbose]   (scans the printed target N times, default 3, sheet moved between)\n       \
          vf3240 --measure-seams <scan.tif>... [--seams ...] [--verbose]\n\
          options: [--dpi 200|300|600|1200|2400] [--gray] [--depth 8|16] [--area x,y,w,h inches] \
          [--uncompressed] [--raw] [--no-register | --register R,B] [--no-destair] [--no-deseam] \
-         [--no-destagger] [--seams gap/step,...x16 | @file] [--vref 0-3]"
-    );
+         [--no-destagger] [--seams gap/step,...x16 | @file] [--vref 0-3]\n\
+         -h, --help: this text. A name starting with a dash is never taken as a file.";
+
+fn usage() -> ExitCode {
+    eprintln!("{USAGE}");
     ExitCode::from(2)
+}
+
+fn wants_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-h" || a == "--help")
 }
 
 /// Take `--flag` out of `args`; true if it was there.
@@ -99,6 +112,8 @@ enum Action {
 
 /// Everything the user asked for, parsed; `None` on a usage error.
 struct Options {
+    /// What each button (1–4, bottom to top) scans in `--multiple`.
+    button_jobs: [Option<job::Job>; 4],
     job: job::Job,
     /// A seam table was given (`--seams` or `VF3240_SEAMS`).
     seams_given: bool,
@@ -200,6 +215,16 @@ fn parse(mut args: Vec<String>) -> Option<Options> {
         eprintln!("vf3240: {dpi} dpi is not implemented (200, 300, 600, 1200 or 2400)");
         return None;
     };
+    // What is left are file names and the line count, none of which start
+    // with a dash, so a mistyped option cannot become an output file.
+    if let Some(a) = args.iter().find(|a| a.starts_with('-')) {
+        eprintln!("vf3240: unknown option {a}");
+        return None;
+    }
+    if prefix.starts_with('-') {
+        eprintln!("vf3240: --prefix must not start with a dash: {prefix}");
+        return None;
+    }
     let mut files = Vec::new();
     let (target, lines) = match (action, args.as_slice()) {
         (Action::CalibrateSeams, []) => (String::new(), mode.full_lines),
@@ -215,39 +240,48 @@ fn parse(mut args: Vec<String>) -> Option<Options> {
         },
         _ => return None,
     };
-    let job = job::Job {
-        mode,
-        lines: area.map_or(lines, |a| {
-            if a[3] > 0.0 {
-                (a[3] * f64::from(dpi)) as u32
+    let make_job = |mode: setup::Mode, lines: u32| {
+        let dpi = mode.dpi;
+        job::Job {
+            mode,
+            lines: area.map_or(lines, |a| {
+                if a[3] > 0.0 {
+                    (a[3] * f64::from(dpi)) as u32
+                } else {
+                    lines
+                }
+            }),
+            raw,
+            compression: if uncompressed {
+                tiff::Compression::None
             } else {
-                lines
-            }
-        }),
-        raw,
-        compression: if uncompressed {
-            tiff::Compression::None
-        } else {
-            tiff::Compression::Deflate
-        },
-        register: if no_register {
-            (0.0, 0.0)
-        } else {
-            register_override.unwrap_or(register::default_shifts(dpi))
-        },
-        motor_vref,
-        destair: !no_destair,
-        deseam: !no_deseam,
-        seams: seam_table,
-        destagger: !no_destagger,
-        gray,
-        depth16,
-        x_pos: area.map_or(0, |a| (a[0] * f64::from(dpi)) as usize),
-        y_pos: area.map_or(0, |a| (a[1] * f64::from(dpi)) as u32),
-        width: area.map_or(0, |a| (a[2] * f64::from(dpi)) as usize),
+                tiff::Compression::Deflate
+            },
+            register: if no_register {
+                (0.0, 0.0)
+            } else {
+                register_override.unwrap_or(register::default_shifts(dpi))
+            },
+            motor_vref,
+            destair: !no_destair,
+            deseam: !no_deseam,
+            seams: seam_table,
+            destagger: !no_destagger,
+            gray,
+            depth16,
+            x_pos: area.map_or(0, |a| (a[0] * f64::from(dpi)) as usize),
+            y_pos: area.map_or(0, |a| (a[1] * f64::from(dpi)) as u32),
+            width: area.map_or(0, |a| (a[2] * f64::from(dpi)) as usize),
+        }
     };
+    let job = make_job(mode, lines);
+    let button_jobs = button_dpis(dpi).map(|d| {
+        d.and_then(setup::Mode::for_dpi)
+            .map(|m| make_job(m, m.full_lines))
+    });
     Some(Options {
         job,
+        button_jobs,
         seams_given,
         action,
         prefix,
@@ -259,7 +293,12 @@ fn parse(mut args: Vec<String>) -> Option<Options> {
 }
 
 fn main() -> ExitCode {
-    let Some(opts) = parse(std::env::args().skip(1).collect()) else {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if wants_help(&args) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let Some(opts) = parse(args) else {
         return usage();
     };
     if !opts.seams_given && matches!(opts.action, Action::Scan | Action::Multiple) {
@@ -270,7 +309,7 @@ fn main() -> ExitCode {
         );
     }
     let result = match opts.action {
-        Action::Multiple => run_multiple(Path::new(&opts.target), &opts.prefix, &opts.job),
+        Action::Multiple => run_multiple(Path::new(&opts.target), &opts.prefix, &opts.button_jobs),
         Action::SeamTarget => target::seam_target_pdf()
             .and_then(|pdf| std::fs::write(&opts.target, pdf))
             .map(|()| eprintln!("wrote {}: A4 landscape, print at 100%", opts.target))
@@ -279,9 +318,7 @@ fn main() -> ExitCode {
         Action::MeasureSeams => calibrate_seams(&opts, false),
         Action::Scan => Device::open()
             .map_err(Into::into)
-            .and_then(|mut dev| {
-                job::scan(&mut dev, &opts.target, &opts.job, &mut |m| eprintln!("{m}"))
-            })
+            .and_then(|mut dev| job::scan(&mut dev, &opts.target, &opts.job, &mut console("")))
             .map(|_| ()),
     };
     match result {
@@ -297,7 +334,7 @@ fn main() -> ExitCode {
 /// `--measure-seams scan.tif` on an existing full-width 2400 dpi scan made
 /// with `--no-deseam --no-destagger`. Prints the table in `--seams` form.
 fn calibrate_seams(opts: &Options, scan: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let mut log = |m: &str| eprintln!("{m}");
+    let mut log = console("");
     let (table, report) = if scan {
         let mut dev = Device::open()?;
         let mut between = |pass: usize| {
@@ -372,19 +409,73 @@ fn button_number(key: u8) -> Option<u8> {
     }
 }
 
+/// The text to write for one job log message. Progress overwrites itself on a
+/// terminal; the next normal message replaces the last progress line. Elsewhere,
+/// such as in a log file, every message is a line of its own.
+fn render(msg: &str, indent: &str, terminal: bool, on_progress: &mut bool) -> String {
+    const CLEAR: &str = "\r\x1b[K";
+    match msg.strip_prefix(job::PROGRESS_MARK) {
+        Some(text) if terminal => {
+            *on_progress = true;
+            // Line wrap off while writing, so a narrow window cuts the line
+            // short instead of wrapping it and defeating the overwrite.
+            format!("{CLEAR}\x1b[?7l{indent}{text}\x1b[?7h")
+        }
+        Some(text) => format!("{indent}{text}\n"),
+        None => {
+            let clear = if std::mem::take(on_progress) {
+                CLEAR
+            } else {
+                ""
+            };
+            format!("{clear}{indent}{msg}\n")
+        }
+    }
+}
+
+/// Log callback for a scan: writes to stderr through `render`.
+fn console(indent: &'static str) -> impl FnMut(&str) {
+    let terminal = std::io::stderr().is_terminal();
+    let mut on_progress = false;
+    let mut last_logged = Instant::now();
+    move |msg| {
+        // Progress comes about once a second; a log file gets one in ten.
+        if !terminal && msg.starts_with(job::PROGRESS_MARK) {
+            if last_logged.elapsed() < LOG_PROGRESS_EVERY {
+                return;
+            }
+            last_logged = Instant::now();
+        }
+        let mut err = std::io::stderr();
+        let _ = err.write_all(render(msg, indent, terminal, &mut on_progress).as_bytes());
+        let _ = err.flush();
+    }
+}
+
+/// Resolution of buttons 1–4 (bottom to top) for a session at `dpi`.
+fn button_dpis(dpi: u32) -> [Option<u32>; 4] {
+    let first = DPI_STEPS.iter().position(|&d| d == dpi);
+    std::array::from_fn(|n| first.and_then(|f| DPI_STEPS.get(f + n).copied()))
+}
+
 fn run_multiple(
     dir: &Path,
     prefix: &str,
-    job: &job::Job,
+    jobs: &[Option<job::Job>; 4],
 ) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut dev = Device::open()?;
     power::set_power_saving(dev.regs(), false)?;
     // Discard an event latched before we started.
     let stale = key_status(&mut dev)?;
+    let tiers: Vec<String> = jobs
+        .iter()
+        .enumerate()
+        .filter_map(|(n, j)| j.map(|j| format!("button {} {} dpi", n + 1, j.mode.dpi)))
+        .collect();
     eprintln!(
-        "ready: {} dpi into {}/{prefix}-NNNN.tif{}; waiting for a button",
-        job.mode.dpi,
+        "ready: {} (button 1 is the bottom one), into {}/{prefix}-NNNN.tif{}; waiting for a button",
+        tiers.join(", "),
         dir.display(),
         if stale != 0 {
             format!(" (discarded stale key event 0x{stale:02x})")
@@ -394,15 +485,22 @@ fn run_multiple(
     );
     loop {
         let key = wait_for_press(&mut dev)?;
+        let Some(n) = button_number(key) else {
+            eprintln!("ignoring unknown key event 0x{key:02x}");
+            continue;
+        };
+        let Some(job) = &jobs[usize::from(n) - 1] else {
+            eprintln!("ignoring button {n}: no lower resolution left for it");
+            continue;
+        };
         let out = next_path(dir, prefix)?;
         let t0 = Instant::now();
-        match button_number(key) {
-            Some(n) => eprintln!("button {n} (0x{key:02x}): scanning {}", out.display()),
-            None => eprintln!("unknown key event 0x{key:02x}: scanning {}", out.display()),
-        }
-        match job::scan(&mut dev, &out.to_string_lossy(), job, &mut |m| {
-            eprintln!("  {m}")
-        }) {
+        eprintln!(
+            "button {n} (0x{key:02x}): {} dpi, scanning {}",
+            job.mode.dpi,
+            out.display()
+        );
+        match job::scan(&mut dev, &out.to_string_lossy(), job, &mut console("  ")) {
             Ok(rows) => eprintln!(
                 "done {}: {rows} rows in {:.1?}",
                 out.display(),
@@ -529,6 +627,88 @@ mod tests {
             dir.join("other-0100.tif")
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn buttons_step_down_from_the_session_resolution() {
+        let b = |d: u32| button_dpis(d);
+        assert_eq!(b(2400), [Some(2400), Some(1200), Some(600), Some(300)]);
+        assert_eq!(b(1200), [Some(1200), Some(600), Some(300), Some(200)]);
+        assert_eq!(b(600), [Some(600), Some(300), Some(200), None]);
+        assert_eq!(b(300), [Some(300), Some(200), None, None]);
+        assert_eq!(b(200), [Some(200), None, None, None]);
+    }
+
+    #[test]
+    fn button_jobs_keep_the_options_and_the_area_in_inches() {
+        let o = opts("--multiple . --dpi 2400 --gray --area 1,2,3,4 --register 0.1,0.2").unwrap();
+        let dpis = [2400, 1200, 600, 300];
+        for (j, dpi) in o.button_jobs.iter().zip(dpis) {
+            let j = j.unwrap();
+            assert_eq!(j.mode.dpi, dpi);
+            assert!(j.gray);
+            assert_eq!(j.register, (0.1, 0.2));
+            assert_eq!((j.x_pos, j.y_pos), (dpi as usize, 2 * dpi));
+            assert_eq!((j.width, j.lines), (3 * dpi as usize, 4 * dpi));
+        }
+        // Without --area each button scans the whole bed at its own resolution,
+        // with that resolution's own colour shifts.
+        let o = opts("--multiple . --dpi 1200").unwrap();
+        for j in o.button_jobs {
+            let j = j.unwrap();
+            assert_eq!(j.lines, j.mode.full_lines);
+            assert_eq!(j.register, register::default_shifts(j.mode.dpi));
+        }
+        assert_eq!(o.button_jobs[3].unwrap().mode.dpi, 200);
+    }
+
+    #[test]
+    fn progress_overwrites_itself_only_on_a_terminal() {
+        let mut on = false;
+        assert_eq!(render("homed", "  ", true, &mut on), "  homed\n");
+        assert_eq!(
+            render("\rline 1", "  ", true, &mut on),
+            "\r\x1b[K\x1b[?7l  line 1\x1b[?7h"
+        );
+        assert_eq!(
+            render("\rline 2", "  ", true, &mut on),
+            "\r\x1b[K\x1b[?7l  line 2\x1b[?7h"
+        );
+        assert_eq!(
+            render("stopped", "  ", true, &mut on),
+            "\r\x1b[K  stopped\n"
+        );
+        assert_eq!(render("homed", "  ", true, &mut on), "  homed\n");
+        let mut on = false;
+        assert_eq!(render("\rline 1", "", false, &mut on), "line 1\n");
+        assert_eq!(render("stopped", "", false, &mut on), "stopped\n");
+    }
+
+    #[test]
+    fn help_is_recognised_anywhere() {
+        let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert!(wants_help(&a("-h")));
+        assert!(wants_help(&a("--help")));
+        assert!(wants_help(&a("x.tif --dpi 600 --help")));
+        assert!(!wants_help(&a("x.tif --dpi 600")));
+    }
+
+    #[test]
+    fn a_leading_dash_is_never_a_file_name() {
+        for bad in [
+            "--helpp",
+            "-x.tif",
+            "-",
+            "--nonsense x.tif",
+            "x.tif -5",
+            "--multiple -dir",
+            "--multiple . --prefix -p",
+            "--measure-seams a.tif -b.tif",
+            "--seam-target -t.pdf",
+        ] {
+            assert!(opts(bad).is_none(), "{bad}");
+        }
+        assert!(opts("x.tif 500 --register -0.1,0.2").is_some());
     }
 
     #[test]

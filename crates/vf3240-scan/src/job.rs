@@ -178,7 +178,12 @@ impl Sink {
 /// Rows in flight between the USB reader and the writer thread (10 MB at 2400 dpi, 16-bit samples).
 const CHANNEL_ROWS: usize = 64;
 /// Lines between progress reports.
-const PROGRESS_EVERY: u32 = 1000;
+const PROGRESS_EVERY: u32 = 100;
+/// Characters in the progress bar; the whole message then fits 80 columns.
+const BAR_WIDTH: u32 = 16;
+/// A log message starting with this replaces the previous progress message
+/// on a terminal; the first character is not part of the text.
+pub const PROGRESS_MARK: char = '\r';
 
 fn mmss(d: std::time::Duration) -> String {
     let s = d.as_secs();
@@ -195,12 +200,15 @@ fn progress(
 ) -> String {
     let per_line = scanning.as_secs_f64() / f64::from(done);
     let remaining = std::time::Duration::from_secs_f64(per_line * f64::from(total - done));
+    let filled = (BAR_WIDTH * done / total) as usize;
     format!(
-        "line {done}/{total} {:3.0}%  elapsed {}  remaining {}  total ~{}",
+        "[{}{}] {:3.0}%  {done}/{total}  elapsed {} of ~{}  remaining {}",
+        "█".repeat(filled),
+        "░".repeat(BAR_WIDTH as usize - filled),
         100.0 * f64::from(done) / f64::from(total),
         mmss(elapsed),
-        mmss(remaining),
-        mmss(elapsed + remaining)
+        mmss(elapsed + remaining),
+        mmss(remaining)
     )
 }
 
@@ -349,12 +357,11 @@ fn run(
         }
         let last_row = t_writer.elapsed();
         let t = Instant::now();
+        let mut problems = None;
         let phase = match st.as_mut() {
             Some(st) => {
                 st.finish(&mut emit)?;
-                if let Some(p) = st.problems() {
-                    eprintln!("vf3240: warning: staircase stage: {p}; this is a driver bug, please report it");
-                }
+                problems = st.problems();
                 st.summary()
             }
             None => {
@@ -363,8 +370,13 @@ fn run(
             }
         };
         sink.finish()?;
+        let warning = problems.map_or(String::new(), |p| {
+            format!(
+                "\nvf3240: warning: staircase stage: {p}; this is a driver bug, please report it"
+            )
+        });
         Ok(format!(
-            "writer: {n} rows, {:.1?} busy ({:.0} µs/row), last row at {last_row:.1?}, finish took {:.1?}; {phase}; output width {out_width}",
+            "writer: {n} rows, {:.1?} busy ({:.0} µs/row), last row at {last_row:.1?}, finish took {:.1?}; {phase}; output width {out_width}{warning}",
             busy,
             busy.as_secs_f64() * 1e6 / f64::from(n.max(1)),
             t.elapsed()
@@ -461,7 +473,10 @@ fn run(
             }
             got += 1;
             if i % PROGRESS_EVERY == 0 && i > 0 {
-                log(&progress(i, lines, t0.elapsed(), t_ready.elapsed()));
+                log(&format!(
+                    "{PROGRESS_MARK}{}",
+                    progress(i, lines, t0.elapsed(), t_ready.elapsed())
+                ));
             }
         }
         Ok(())
@@ -558,7 +573,7 @@ mod tests {
         // 1000 of 4000 lines in 10 s of scanning, 14 s since the job began.
         assert_eq!(
             progress(1000, 4000, Duration::from_secs(14), Duration::from_secs(10)),
-            "line 1000/4000  25%  elapsed 0:14  remaining 0:30  total ~0:44"
+            "[████░░░░░░░░░░░░]  25%  1000/4000  elapsed 0:14 of ~0:44  remaining 0:30"
         );
         assert_eq!(mmss(Duration::from_secs(417)), "6:57");
     }
