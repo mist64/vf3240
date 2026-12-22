@@ -7,7 +7,7 @@ driver passes all three through. Pure Rust over libusb, no vendor software.
 
 Also sold as the Mysher VF3240 and the Sanwa PSC12UF / 400-SCN057; USB
 `2e5a:d011`. The defects and the corrections are explained in
-[this post](https://www.pagetable.com/?p=302).
+[this post](https://www.pagetable.com/302).
 
 ## Features
 
